@@ -626,7 +626,8 @@ extension OmniPumpManager {
             basalDeliveryState: basalDeliveryState(for: state, at: date),
             bolusState: bolusState(for: state, at: date),
             insulinType: state.insulinType,
-            deliveryIsUncertain: state.podState?.needsCommsRecovery == true
+            deliveryIsUncertain: state.podState?.needsCommsRecovery == true,
+            reservoirLevel: state.reservoirLevel?.pumpReservoirLevel
         )
     }
 
@@ -861,7 +862,7 @@ extension OmniPumpManager {
     }
 
     // From last status response
-    var reservoirLevel: ReservoirLevel? {
+    var reservoirLevel: PodReservoirLevel? {
         return state.reservoirLevel
     }
 
