@@ -53,16 +53,16 @@ final class DeviceHandoffTests: XCTestCase {
         return state
     }
 
-    func export(_ state: OmniPumpManagerState) -> SharedDeviceConfiguration {
+    func export(_ state: OmniPumpManagerState) -> SharedPluginConfiguration {
         state.sharedConfiguration(managerIdentifier: "Omni")
     }
 
-    func adopt(_ configuration: SharedDeviceConfiguration, localState: [String: Any]? = nil) throws -> OmniPumpManagerState {
+    func adopt(_ configuration: SharedPluginConfiguration, localState: [String: Any]? = nil) throws -> OmniPumpManagerState {
         let raw = try XCTUnwrap(OmniPumpManager.adoptedRawState(from: configuration, localState: localState))
         return try XCTUnwrap(OmniPumpManagerState(rawValue: raw))
     }
 
-    func exportedPod(_ configuration: SharedDeviceConfiguration) -> [String: Any]? {
+    func exportedPod(_ configuration: SharedPluginConfiguration) -> [String: Any]? {
         configuration.state["podState"] as? [String: Any]
     }
 
@@ -97,15 +97,14 @@ final class DeviceHandoffTests: XCTestCase {
         XCTAssertEqual(transport?["eapSeq"] as? Int, 41, "the pod resyncs the EAP sequence; it still travels")
         XCTAssertEqual(transport?["messageNumber"] as? Int, 3)
         XCTAssertNotNil(pod?["unfinalizedBolus"], "in-flight doses travel with the export")
-        XCTAssertEqual(configuration.deliveredUnits, 12.35)
-        XCTAssertEqual(configuration.asOf, measuredAt, "the total is as of its reading")
+        XCTAssertEqual(configuration.asOf, measuredAt, "the export is as of the pod's last reading")
     }
 
     // MARK: - Adopt
 
     func testAdoptRoundTripsIdentityKeysAndInFlightDoses() throws {
         let exporter = makeState()
-        let configuration = try XCTUnwrap(SharedDeviceConfiguration(rawValue: export(exporter).rawValue))
+        let configuration = try XCTUnwrap(SharedPluginConfiguration(rawValue: export(exporter).rawValue))
 
         let adopter = try adopt(configuration)
         let pod = try XCTUnwrap(adopter.podState)
@@ -119,6 +118,10 @@ final class DeviceHandoffTests: XCTestCase {
         XCTAssertNil(pod.unacknowledgedCommand)
         XCTAssertNil(pod.bleMessageTransportState.ck, "no session falls through from the exporter")
         XCTAssertNil(pod.bleMessageTransportState.noncePrefix)
+
+        // The delivered total travels in the pod's own state, with the time it was read.
+        XCTAssertEqual(pod.lastInsulinMeasurements?.delivered, 12.35)
+        XCTAssertEqual(pod.lastInsulinMeasurements?.validTime, measuredAt)
 
         // The same dose reported under the same identity, from either manager.
         let theirs = NewPumpEvent(try XCTUnwrap(exporter.podState?.unfinalizedBolus))
@@ -164,7 +167,7 @@ final class DeviceHandoffTests: XCTestCase {
         XCTAssertTrue(OmniPumpManager.takeControlNeedsSearch(adopting: export(makeState()), localState: nil))
         XCTAssertFalse(OmniPumpManager.takeControlNeedsSearch(adopting: export(makeState()), localState: watchLocalState))
         XCTAssertFalse(OmniPumpManager.takeControlNeedsSearch(
-            adopting: SharedDeviceConfiguration(managerIdentifier: "Omni", asOf: Date(), state: [:]), localState: nil))
+            adopting: SharedPluginConfiguration(managerIdentifier: "Omni", asOf: Date(), state: [:]), localState: nil))
     }
 
     /// What `releaseControl()` does with an unproven handle, through the pod comms as it does it.
@@ -239,8 +242,58 @@ final class DeviceHandoffTests: XCTestCase {
         pod.unfinalizedTempBasal = UnfinalizedDose(doseId: nil, tempBasalRate: 1, startTime: Date(), duration: .minutes(30),
                                                    isHighTemp: false, automatic: true, scheduledCertainty: .certain, insulinType: .novolog)
         watch.updatePodStateFromPodComms(pod)
-        // As it travels: through the other controller's export.
-        return try XCTUnwrap(OmniPumpManagerState(rawValue: export(watch).state)?.podState)
+        // As it travels: through the other controller's report, as a property list.
+        return try XCTUnwrap(PodState(rawValue: try XCTUnwrap(reportedPod(try travelled(watch.stateReport(managerIdentifier: "Omni"))))))
+    }
+
+    func reportedPod(_ report: DeviceStateReport) -> PodState.RawValue? {
+        report.state[OmniPumpManagerState.reportedPodKey] as? PodState.RawValue
+    }
+
+    func travelled(_ report: DeviceStateReport) throws -> DeviceStateReport {
+        let data = try PropertyListSerialization.data(fromPropertyList: report.rawValue, format: .binary, options: 0)
+        let raw = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        return try XCTUnwrap(DeviceStateReport(rawValue: raw))
+    }
+
+    func testTheReportCarriesThePodsFactsAndNoKeys() throws {
+        let watch = try adopt(export(makeState()), localState: watchLocalState)
+        XCTAssertEqual(watch.podState?.ltk, ltk, "the controller holding the pod has the key")
+
+        let report = try travelled(watch.stateReport(managerIdentifier: "Omni"))
+        let raw = try XCTUnwrap(reportedPod(report))
+        let reported = try XCTUnwrap(PodState(rawValue: raw))
+
+        XCTAssertEqual(report.managerIdentifier, "Omni")
+        XCTAssertEqual(Set(report.state.keys), [OmniPumpManagerState.reportedPodKey], "the pod alone, none of the manager's settings")
+        XCTAssertNil(raw["ltk"], "no long-term key")
+        XCTAssertNil(raw["signingKey"])
+        XCTAssertNil(raw["bleIdentifier"], "no handle")
+        XCTAssertNil(reported.ltk)
+        XCTAssertEqual(reported.bleMessageTransportState, BleMessageTransportState(), "no session keys or counters")
+        XCTAssertEqual(reported.address, address, "the pod's identity")
+        XCTAssertEqual(12.35, try XCTUnwrap(reported.lastInsulinMeasurements).delivered, accuracy: 0.001)
+    }
+
+    func testAReportWithoutAPodHasAnEmptyState() throws {
+        var state = makeState()
+        state.updatePodStateFromPodComms(nil)
+
+        let report = try travelled(state.stateReport(managerIdentifier: "Omni"))
+
+        XCTAssertNil(reportedPod(report))
+        XCTAssertTrue(report.state.isEmpty)
+    }
+
+    func testSyncKeepsThisControllersKeys() throws {
+        var state = makeState()
+        state.releaseControl()
+        let ours = try XCTUnwrap(state.podState)
+
+        let synced = ours.synced(from: try makeReportedPod(from: state))
+
+        XCTAssertEqual(synced.ltk, ltk, "the report brings none, and this controller's is kept")
+        XCTAssertEqual(synced.bleMessageTransportState, ours.bleMessageTransportState)
     }
 
     func testSyncTakesTheOtherControllersFactsAboutThePod() throws {
