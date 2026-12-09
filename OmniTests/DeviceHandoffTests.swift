@@ -629,6 +629,23 @@ final class DeviceHandoffTests: XCTestCase {
         XCTAssertEqual(try adopt(export(makeState())).podState?.ltk, ltk)
     }
 
+    // MARK: - Whether there is a pod (`hasDevice`)
+
+    func testAPodIsADeviceOnceItsSetupIsCompleteWhateverHasBeenReadFromIt() throws {
+        var unread = makePodState()
+        unread.lastInsulinMeasurements = nil
+        XCTAssertTrue(makeState(pod: unread).hasSetupPod, "a pod whose total has not been read yet is still a pod")
+        XCTAssertTrue(makeState(pod: try faulted(code: 0x14)).hasSetupPod, "a faulted pod is still there to deactivate")
+
+        var inSetup = makePodState()
+        inSetup.setupProgress = .priming
+        XCTAssertFalse(makeState(pod: inSetup).hasSetupPod, "a pod still in setup is not one to hand over")
+
+        var forgotten = makeState()
+        forgotten.updatePodStateFromPodComms(nil)
+        XCTAssertFalse(forgotten.hasSetupPod)
+    }
+
     // MARK: - Fault text for the host
 
     func faulted(code: UInt8) throws -> PodState {
@@ -691,6 +708,86 @@ final class DeviceHandoffTests: XCTestCase {
         XCTAssertEqual(alert.backgroundContent.body, OmniPumpManagerError.noPodPaired.localizedDescription)
         XCTAssertEqual(alert.backgroundContent.actions.map(\.identifier), ["acknowledge", OmniPumpManager.deactivatePodAlertAction])
         XCTAssertEqual(alert.backgroundContent.actions.last?.label, "Try Again")
+    }
+
+    // MARK: - One Deactivate Pod at a time
+
+    /// Work that waits until the test lets it end, counting its runs.
+    private final class HeldWork {
+        let runs = Locked(0)
+        private let waiting = Locked<[CheckedContinuation<Void, Never>]>([])
+        var error: Error?
+
+        func run() async throws {
+            runs.mutate { $0 += 1 }
+            await withCheckedContinuation { continuation in waiting.mutate { $0.append(continuation) } }
+            if let error { throw error }
+        }
+
+        /// Lets a run that has started end; false when none is waiting yet.
+        func letEnd() -> Bool {
+            var held: [CheckedContinuation<Void, Never>] = []
+            waiting.mutate { held = $0; $0 = [] }
+            held.forEach { $0.resume() }
+            return !held.isEmpty
+        }
+
+        func letEndWhenStarted() async {
+            while !letEnd() { await Task.yield() }
+        }
+    }
+
+    func testADeactivationAskedForAgainWhileOneRunsIsTheSameRun() async throws {
+        let deactivation = SharedRun()
+        let work = HeldWork()
+
+        // The fault alert's Deactivate Pod, then the watch's button while it is still running.
+        let first = deactivation.start(work.run)
+        let second = deactivation.start(work.run)
+        XCTAssertEqual(first, second, "the second request got the run under way")
+
+        await work.letEndWhenStarted()
+        try await first.value
+        try await second.value
+        XCTAssertEqual(work.runs.value, 1, "the pod was deactivated once")
+    }
+
+    func testAFailedDeactivationFailsEveryRequestThatWaitedOnIt() async {
+        let deactivation = SharedRun()
+        let work = HeldWork()
+        work.error = OmniPumpManagerError.noPodPaired
+
+        let first = deactivation.start(work.run)
+        let second = deactivation.start(work.run)
+        await work.letEndWhenStarted()
+
+        for request in [first, second] {
+            do {
+                try await request.value
+                XCTFail("each request hears that the pod was not deactivated")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, OmniPumpManagerError.noPodPaired.localizedDescription)
+            }
+        }
+        XCTAssertEqual(work.runs.value, 1)
+    }
+
+    func testADeactivationAskedForAfterOneEndedRunsAgain() async throws {
+        let deactivation = SharedRun()
+        let work = HeldWork()
+        work.error = OmniPumpManagerError.noPodPaired
+
+        // Try Again, after a failure: a new run, not the ended one.
+        let failed = deactivation.start(work.run)
+        await work.letEndWhenStarted()
+        _ = await failed.result
+
+        work.error = nil
+        let again = deactivation.start(work.run)
+        XCTAssertNotEqual(again, failed)
+        await work.letEndWhenStarted()
+        try await again.value
+        XCTAssertEqual(work.runs.value, 2)
     }
 
     // MARK: -
